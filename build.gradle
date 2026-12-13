@@ -1,0 +1,89 @@
+plugins {
+    id 'net.fabricmc.fabric-loom' version '1.19-SNAPSHOT' apply false
+    id 'net.fabricmc.fabric-loom-remap' version '1.19-SNAPSHOT' apply false
+}
+
+def versions = new Properties()
+file('versions.properties').withInputStream { versions.load(it) }
+def fabricApi = versions.getProperty(mc)
+if (fabricApi == null) throw new GradleException("Unsupported Minecraft version: ${mc}")
+
+// 26.x and newer: unobfuscated Minecraft, Java 25. 1.21.x: Mojang mappings, Java 21.
+def modern = !mc.startsWith('1.')
+def javaVersion = modern ? 25 : 21
+
+apply plugin: modern ? 'net.fabricmc.fabric-loom' : 'net.fabricmc.fabric-loom-remap'
+
+// Minecraft changed a lot of client code between versions. Anything that differs lives in
+// src/compat/<feature>/<versions>. This says which folder of each feature a version needs.
+def compatFolders = { String v ->
+    boolean is26 = !v.startsWith('1.')
+    def parts = v.tokenize('.')
+    int patch = is26 ? 0 : (parts.size() > 2 ? parts[2] as int : 0)
+    def folders = []
+    if (is26) {
+        folders << 'client-entry/26.1+'
+        folders << 'canvas/26.1+'
+        folders << 'editor-screen/26.1+'
+        folders << (v.startsWith('26.1') ? 'screen-opener/26.1.x' : 'screen-opener/26.2+')
+    } else {
+        folders << 'client-entry/1.21-1.21.11'
+        folders << (patch >= 6 ? 'canvas/1.21.6-1.21.11' : 'canvas/1.21-1.21.5')
+        folders << (patch >= 9 ? 'editor-screen/1.21.9-1.21.11' : 'editor-screen/1.21-1.21.8')
+    }
+    folders << ((is26 || patch >= 5) ? 'arrow-hit/1.21.5+' : 'arrow-hit/1.21-1.21.4')
+    return folders
+}
+
+def compareVersions = { String a, String b ->
+    def x = a.tokenize('.')*.toInteger()
+    def y = b.tokenize('.')*.toInteger()
+    for (int i = 0; i < Math.max(x.size(), y.size()); i++) {
+        int diff = (i < x.size() ? x[i] : 0) <=> (i < y.size() ? y[i] : 0)
+        if (diff != 0) return diff
+    }
+    return 0
+}
+
+// A jar is built against `mc` but also runs on every version up to `lastMc` (see releases.properties)
+def releases = new Properties()
+file('releases.properties').withInputStream { releases.load(it) }
+def lastMc = releases.getProperty(mc, mc)
+if (versions.getProperty(lastMc) == null) throw new GradleException("Unsupported Minecraft version: ${lastMc}")
+
+versions.stringPropertyNames().findAll { compareVersions(it, mc) >= 0 && compareVersions(it, lastMc) <= 0 }.each {
+    if (compatFolders(it) != compatFolders(mc)) {
+        throw new GradleException("${mc} to ${lastMc} can't share a jar: ${it} needs different sources")
+    }
+}
+
+def mcRange = lastMc == mc ? mc : ">=${mc} <=${lastMc}"
+def mcLabel = lastMc == mc ? mc : "${mc}-${lastMc}"
+
+sourceSets.main.java.srcDirs = ['src/main/java'] + compatFolders(mc).collect { "src/compat/${it}".toString() }
+
+version = "${mod_version}+${mcLabel}"
+base.archivesName = 'astrial-slowfalltimer'
+
+dependencies {
+    minecraft "com.mojang:minecraft:${mc}"
+    if (modern) {
+        implementation "net.fabricmc:fabric-loader:${loader_version}"
+        implementation "net.fabricmc.fabric-api:fabric-api:${fabricApi}"
+    } else {
+        mappings loom.officialMojangMappings()
+        modImplementation "net.fabricmc:fabric-loader:${loader_version}"
+        modImplementation "net.fabricmc.fabric-api:fabric-api:${fabricApi}"
+    }
+}
+
+processResources {
+    def values = [version: project.version.toString(), mcRange: mcRange.toString(), java: javaVersion, brand: brand_name]
+    inputs.properties(values)
+    filesMatching(['fabric.mod.json', 'slowfalltimer.mixins.json']) { expand values }
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.release = javaVersion
+    options.encoding = 'UTF-8'
+}
